@@ -14,11 +14,7 @@ type DownloadResponse = {
   error?: string
   downloadUrl?: string
   filename?: string
-}
-
-type SlidesResponse = {
   images?: string[]
-  error?: string
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')
@@ -475,42 +471,12 @@ form.addEventListener('submit', async (event) => {
     return
   }
 
-  setBusy(true, 'Checking link...')
+  setBusy(true, 'Checking available options...')
   setMessage('')
   slideResults.replaceChildren()
 
   try {
-    // First, check whether the backend supports photo slides.
-    if (!audioOnly.checked) {
-      try {
-        const slidesResponse = await fetch(
-          `/api/slides?url=${encodeURIComponent(rawUrl)}`,
-          { headers: { Accept: 'application/json' } }
-        )
-
-        if (slidesResponse.ok) {
-          const slidesData =
-            (await slidesResponse.json()) as SlidesResponse
-
-          if (
-            Array.isArray(slidesData.images) &&
-            renderSlides(slidesData.images)
-          ) {
-            setMessage(
-              'Photo links found. Open each photo to view or save it, subject to the source’s permissions.',
-              'success'
-            )
-            return
-          }
-        }
-      } catch {
-        // A failed photo check should not hide the video result.
-      }
-    }
-
-    // Ask the backend to handle only authorized provider workflows.
-    setBusy(true, 'Checking available options...')
-
+    // Ask the backend to resolve slides or authorized media in a single call.
     const response = await fetch('/api/download', {
       method: 'POST',
       headers: {
@@ -541,6 +507,18 @@ form.addEventListener('submit', async (event) => {
 
     if (!response.ok) {
       throw new Error(data.error || 'This download is not available.')
+    }
+
+    if (
+      !audioOnly.checked &&
+      Array.isArray(data.images) &&
+      renderSlides(data.images)
+    ) {
+      setMessage(
+        'Photo links found. Open each photo to view or save it, subject to the source’s permissions.',
+        'success'
+      )
+      return
     }
 
     if (!data.downloadUrl || !isSafeMediaUrl(data.downloadUrl)) {

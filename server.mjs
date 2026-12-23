@@ -50,19 +50,28 @@ function isSupportedUrl(value) {
   }
 }
 
-function isTikTokUrl(value) {
+function isInstagramUrl(value) {
   try {
     const host = new URL(value).hostname.toLowerCase()
-    return [
-      'tiktok.com',
-      'www.tiktok.com',
-      'm.tiktok.com',
-      'vm.tiktok.com',
-      'vt.tiktok.com'
-    ].includes(host)
+    return host === 'instagram.com' || host === 'www.instagram.com'
   } catch {
     return false
   }
+}
+
+function extractInstagramShortcode(value) {
+  try {
+    const parsed = new URL(value)
+    const match = parsed.pathname.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/)
+    return match ? match[1] : null
+  } catch {
+    return null
+  }
+}
+
+function normalizeTikWmUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return ''
+  return rawUrl.startsWith('/') ? `https://www.tikwm.com${rawUrl}` : rawUrl
 }
 
 // Avoid proxying requests to local/private network addresses.
@@ -137,33 +146,75 @@ async function isPublicHttpsUrl(value) {
   }
 }
 
-// TikTok resolver
+function isTikTokUrl(value) {
+  try {
+    const host = new URL(value).hostname.toLowerCase()
+    return [
+      'tiktok.com',
+      'www.tiktok.com',
+      'm.tiktok.com',
+      'vm.tiktok.com',
+      'vt.tiktok.com'
+    ].includes(host)
+  } catch {
+    return false
+  }
+}
+
+// TikTok resolver (handles videos, audio, and photo slides, with 1s rate-limit retry)
 async function resolveTikTok(url, quality, mode) {
   const endpoint = new URL('https://www.tikwm.com/api/')
   endpoint.searchParams.set('url', url)
   endpoint.searchParams.set('hd', '1')
 
-  const res = await fetch(endpoint, {
-    headers: { 'User-Agent': 'TikClip/1.0' },
-    signal: AbortSignal.timeout(20000)
-  })
+  let result
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(endpoint, {
+      headers: { 'User-Agent': 'TikClip/1.0' },
+      signal: AbortSignal.timeout(20000)
+    })
 
-  if (!res.ok) {
-    throw new Error(`TikTok resolver returned HTTP ${res.status}`)
+    if (!res.ok) {
+      throw new Error(`TikTok resolver returned HTTP ${res.status}`)
+    }
+
+    result = await res.json()
+    if (result?.code === 0 && result?.data) break
+
+    // TikWM free tier enforces 1 req/s; retry once after 1.1s if rate-limited.
+    if (attempt === 0 && result?.code === -1) {
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      continue
+    }
+
+    throw new Error(result?.msg || 'TikTok could not provide this media.')
   }
 
-  const result = await res.json()
   const data = result?.data
-
   if (!data || result.code !== 0) {
     throw new Error('TikTok could not provide this media.')
   }
 
-  const mediaUrl = mode === 'audio'
+  if (mode !== 'audio' && Array.isArray(data.images) && data.images.length > 0) {
+    const safeImages = []
+    for (const img of data.images) {
+      const normalized = normalizeTikWmUrl(img)
+      if (normalized && await isPublicHttpsUrl(normalized)) {
+        safeImages.push(normalized)
+      }
+    }
+    if (safeImages.length > 0) {
+      return { images: safeImages }
+    }
+  }
+
+  const rawMediaUrl = mode === 'audio'
     ? data.music
     : quality === 'standard'
       ? data.play
       : data.hdplay || data.play
+
+  const mediaUrl = normalizeTikWmUrl(rawMediaUrl)
 
   if (!mediaUrl || !await isPublicHttpsUrl(mediaUrl)) {
     throw new Error('TikTok did not return a valid media URL.')
@@ -172,6 +223,57 @@ async function resolveTikTok(url, quality, mode) {
   return {
     url: mediaUrl,
     filename: `tikclip-${mode}.${mode === 'audio' ? 'mp3' : 'mp4'}`
+  }
+}
+
+// Instagram resolver for public posts/reels via embed endpoint
+async function resolveInstagram(url, mode) {
+  if (mode === 'audio') {
+    throw new Error('Instagram audio-only extraction requires Cobalt.')
+  }
+
+  const shortcode = extractInstagramShortcode(url)
+  if (!shortcode) {
+    throw new Error('Could not find an Instagram post or reel ID in this link.')
+  }
+
+  const embedRes = await fetch(
+    `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+    {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml'
+      },
+      signal: AbortSignal.timeout(15000)
+    }
+  )
+
+  if (!embedRes.ok) {
+    throw new Error(`Instagram embed returned HTTP ${embedRes.status}`)
+  }
+
+  const html = await embedRes.text()
+  const videoMatch =
+    html.match(/"video_url":"([^"]+)"/) ||
+    html.match(/\\"video_url\\":\\"([^\\"]+)\\"/)
+
+  if (!videoMatch?.[1]) {
+    throw new Error('Instagram did not expose a direct video URL for this post.')
+  }
+
+  const decodedUrl = videoMatch[1]
+    .replace(/\\u0026/g, '&')
+    .replace(/\\\//g, '/')
+    .replace(/\\"/g, '"')
+
+  if (!await isPublicHttpsUrl(decodedUrl)) {
+    throw new Error('Instagram returned an invalid media URL.')
+  }
+
+  return {
+    url: decodedUrl,
+    filename: `tikclip-instagram-${shortcode}.mp4`
   }
 }
 
@@ -340,10 +442,20 @@ app.post('/api/download', async (request, response) => {
       } catch (error) {
         console.warn('TikTok resolver failed:', error.message)
       }
+    } else if (isInstagramUrl(url)) {
+      try {
+        media = await resolveInstagram(url, mode)
+      } catch (error) {
+        console.warn('Instagram resolver failed:', error.message)
+      }
     }
 
     if (!media) {
       media = await resolveCobalt(url, quality, mode)
+    }
+
+    if (media.images) {
+      return response.json({ images: media.images })
     }
 
     const downloadUrl = new URL('/api/media', request.protocol + '://' + request.get('host'))
