@@ -253,6 +253,67 @@ async function resolveCobalt(url, quality, mode) {
   }
 }
 
+// Photo slides resolution (TikTok photo posts)
+app.get('/api/slides', async (request, response) => {
+  const url = typeof request.query.url === 'string'
+    ? request.query.url.trim()
+    : ''
+
+  if (!url || !isSupportedUrl(url)) {
+    return response.status(400).json({
+      error: 'Please enter a valid HTTPS link from a supported platform.'
+    })
+  }
+
+  if (!isTikTokUrl(url)) {
+    return response.status(404).json({
+      error: 'No photo slides found in this link.'
+    })
+  }
+
+  try {
+    const endpoint = new URL('https://www.tikwm.com/api/')
+    endpoint.searchParams.set('url', url)
+    endpoint.searchParams.set('hd', '1')
+
+    const res = await fetch(endpoint, {
+      headers: { 'User-Agent': 'TikClip/1.0' },
+      signal: AbortSignal.timeout(15000)
+    })
+
+    if (!res.ok) {
+      return response.status(404).json({
+        error: 'No photo slides found in this link.'
+      })
+    }
+
+    const result = await res.json()
+    const rawImages = Array.isArray(result?.data?.images)
+      ? result.data.images
+      : []
+
+    const safeImages = []
+    for (const img of rawImages) {
+      if (typeof img === 'string' && await isPublicHttpsUrl(img)) {
+        safeImages.push(img)
+      }
+    }
+
+    if (safeImages.length === 0) {
+      return response.status(404).json({
+        error: 'No photo slides found in this link.'
+      })
+    }
+
+    return response.json({ images: safeImages })
+  } catch (error) {
+    console.warn('Slides resolution failed:', error.message)
+    return response.status(502).json({
+      error: 'Could not check photo slides for this link.'
+    })
+  }
+})
+
 // Download resolution
 app.post('/api/download', async (request, response) => {
   const url = typeof request.body?.url === 'string'
@@ -302,6 +363,37 @@ app.post('/api/download', async (request, response) => {
   }
 })
 
+async function fetchPublicMedia(initialUrl, maxRedirects = 3) {
+  let currentUrl = initialUrl
+
+  for (let i = 0; i <= maxRedirects; i++) {
+    const res = await fetch(currentUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 TikClip/1.0' },
+      signal: AbortSignal.timeout(60000),
+      redirect: 'manual'
+    })
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (!location || i === maxRedirects) {
+        throw new Error('Too many redirects from media server.')
+      }
+
+      const nextUrl = new URL(location, currentUrl).href
+      if (!await isPublicHttpsUrl(nextUrl)) {
+        throw new Error('Media server redirected to an invalid URL.')
+      }
+
+      currentUrl = nextUrl
+      continue
+    }
+
+    return res
+  }
+
+  throw new Error('Could not resolve media redirects.')
+}
+
 // Stream the resolved media to the user
 app.get('/api/media', async (request, response) => {
   const source = typeof request.query.source === 'string'
@@ -317,11 +409,7 @@ app.get('/api/media', async (request, response) => {
   }
 
   try {
-    const media = await fetch(source, {
-      headers: { 'User-Agent': 'Mozilla/5.0 TikClip/1.0' },
-      signal: AbortSignal.timeout(60000),
-      redirect: 'error'
-    })
+    const media = await fetchPublicMedia(source)
 
     if (!media.ok || !media.body) {
       return response.status(502).json({

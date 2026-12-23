@@ -84,7 +84,7 @@ app.innerHTML = `
             required
           >
 
-          <button class="clear-button" id="clear-button" type="button">
+          <button class="clear-button" id="clear-button" type="button" hidden>
             Clear
           </button>
 
@@ -132,7 +132,7 @@ app.innerHTML = `
     <section class="how-it-works" aria-labelledby="how-title">
       <div class="section-heading">
         <span class="section-kicker">01 / 03</span>
-        <h2 id="how-title">Three simple steps<br>to manage your media.</h2>
+        <h2 id="how-title">Three simple steps <br>to manage your media.</h2>
       </div>
 
       <div class="steps">
@@ -415,8 +415,17 @@ function renderSlides(images: string[]) {
   return true
 }
 
+function syncClearButton() {
+  clearButton.hidden = input.value.trim().length === 0
+}
+
+syncClearButton()
+
+input.addEventListener('input', syncClearButton)
+
 clearButton.addEventListener('click', () => {
   input.value = ''
+  syncClearButton()
   setMessage('')
   slideResults.replaceChildren()
   input.focus()
@@ -429,6 +438,7 @@ pasteButton.addEventListener('click', async () => {
     }
 
     input.value = await navigator.clipboard.readText()
+    syncClearButton()
     input.focus()
 
     setMessage(

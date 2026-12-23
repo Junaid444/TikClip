@@ -99,6 +99,17 @@
   color: #98a69b;
 }
 
+:root[data-theme='dark'] .clear-button {
+  border-color: #536156;
+  color: #aab5ab;
+}
+
+:root[data-theme='dark'] .clear-button:hover {
+  color: #e8eee5;
+  border-color: #e8eee5;
+  background: #26342c;
+}
+
 :root[data-theme='dark'] .toggle-track {
   background: #536156;
 }
