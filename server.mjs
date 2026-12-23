@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import dns from 'node:dns/promises'
 import net from 'node:net'
+import { igdl, fbdown, twitter, ttdl } from 'btch-downloader'
 
 const app = express()
 const port = process.env.PORT || 3001
@@ -54,6 +55,34 @@ function isInstagramUrl(value) {
   try {
     const host = new URL(value).hostname.toLowerCase()
     return host === 'instagram.com' || host === 'www.instagram.com'
+  } catch {
+    return false
+  }
+}
+
+function isFacebookUrl(value) {
+  try {
+    const host = new URL(value).hostname.toLowerCase()
+    return [
+      'facebook.com',
+      'www.facebook.com',
+      'm.facebook.com',
+      'fb.watch'
+    ].includes(host)
+  } catch {
+    return false
+  }
+}
+
+function isTwitterUrl(value) {
+  try {
+    const host = new URL(value).hostname.toLowerCase()
+    return [
+      'x.com',
+      'www.x.com',
+      'twitter.com',
+      'www.twitter.com'
+    ].includes(host)
   } catch {
     return false
   }
@@ -226,55 +255,90 @@ async function resolveTikTok(url, quality, mode) {
   }
 }
 
-// Instagram resolver for public posts/reels via embed endpoint
+// Instagram resolver via btch-downloader (retries once on transient empty response)
 async function resolveInstagram(url, mode) {
   if (mode === 'audio') {
-    throw new Error('Instagram audio-only extraction requires Cobalt.')
+    throw new Error('Instagram audio-only extraction is not supported without Cobalt.')
   }
 
-  const shortcode = extractInstagramShortcode(url)
-  if (!shortcode) {
-    throw new Error('Could not find an Instagram post or reel ID in this link.')
-  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const data = await igdl(url)
+    const items = Array.isArray(data?.result) ? data.result : []
 
-  const embedRes = await fetch(
-    `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-    {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml'
-      },
-      signal: AbortSignal.timeout(15000)
+    for (const item of items) {
+      const candidate = item?.url
+      if (typeof candidate === 'string' && candidate && await isPublicHttpsUrl(candidate)) {
+        const shortcode = extractInstagramShortcode(url) || 'media'
+        return {
+          url: candidate,
+          filename: `tikclip-instagram-${shortcode}.mp4`
+        }
+      }
     }
-  )
 
-  if (!embedRes.ok) {
-    throw new Error(`Instagram embed returned HTTP ${embedRes.status}`)
+    if (attempt === 0) {
+      await new Promise(resolve => setTimeout(resolve, 800))
+    }
   }
 
-  const html = await embedRes.text()
-  const videoMatch =
-    html.match(/"video_url":"([^"]+)"/) ||
-    html.match(/\\"video_url\\":\\"([^\\"]+)\\"/)
+  throw new Error('Instagram could not provide a downloadable video for this link.')
+}
 
-  if (!videoMatch?.[1]) {
-    throw new Error('Instagram did not expose a direct video URL for this post.')
+// Facebook resolver via btch-downloader (retries once on transient empty response)
+async function resolveFacebook(url, quality, mode) {
+  if (mode === 'audio') {
+    throw new Error('Facebook audio-only extraction is not supported without Cobalt.')
   }
 
-  const decodedUrl = videoMatch[1]
-    .replace(/\\u0026/g, '&')
-    .replace(/\\\//g, '/')
-    .replace(/\\"/g, '"')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const data = await fbdown(url)
+    const candidate =
+      quality === 'standard'
+        ? data?.Normal_video || data?.HD
+        : data?.HD || data?.Normal_video
 
-  if (!await isPublicHttpsUrl(decodedUrl)) {
-    throw new Error('Instagram returned an invalid media URL.')
+    if (typeof candidate === 'string' && candidate && await isPublicHttpsUrl(candidate)) {
+      return {
+        url: candidate,
+        filename: 'tikclip-facebook.mp4'
+      }
+    }
+
+    if (attempt === 0) {
+      await new Promise(resolve => setTimeout(resolve, 800))
+    }
   }
 
-  return {
-    url: decodedUrl,
-    filename: `tikclip-instagram-${shortcode}.mp4`
+  throw new Error('Facebook could not provide a downloadable video for this link.')
+}
+
+// X / Twitter resolver via btch-downloader
+async function resolveTwitter(url, quality, mode) {
+  if (mode === 'audio') {
+    throw new Error('X audio-only extraction is not supported without Cobalt.')
   }
+
+  const data = await twitter(url)
+  const entries = Array.isArray(data?.url) ? data.url : []
+  let candidate = ''
+
+  for (const entry of entries) {
+    if (quality === 'standard') {
+      candidate = entry?.sd || entry?.hd || candidate
+    } else {
+      candidate = entry?.hd || entry?.sd || candidate
+    }
+    if (candidate) break
+  }
+
+  if (typeof candidate === 'string' && await isPublicHttpsUrl(candidate)) {
+    return {
+      url: candidate,
+      filename: 'tikclip-x.mp4'
+    }
+  }
+
+  throw new Error('X could not provide a downloadable video for this link.')
 }
 
 // Cobalt resolver
@@ -440,13 +504,39 @@ app.post('/api/download', async (request, response) => {
       try {
         media = await resolveTikTok(url, quality, mode)
       } catch (error) {
-        console.warn('TikTok resolver failed:', error.message)
+        console.warn('TikTok primary resolver failed:', error.message)
+        try {
+          const fallback = await ttdl(url)
+          const rawUrl = mode === 'audio'
+            ? fallback?.audio?.[0]
+            : fallback?.video?.[0]
+          if (typeof rawUrl === 'string' && await isPublicHttpsUrl(rawUrl)) {
+            media = {
+              url: rawUrl,
+              filename: `tikclip-${mode}.${mode === 'audio' ? 'mp3' : 'mp4'}`
+            }
+          }
+        } catch (fallbackErr) {
+          console.warn('TikTok fallback resolver failed:', fallbackErr.message)
+        }
       }
     } else if (isInstagramUrl(url)) {
       try {
         media = await resolveInstagram(url, mode)
       } catch (error) {
         console.warn('Instagram resolver failed:', error.message)
+      }
+    } else if (isFacebookUrl(url)) {
+      try {
+        media = await resolveFacebook(url, quality, mode)
+      } catch (error) {
+        console.warn('Facebook resolver failed:', error.message)
+      }
+    } else if (isTwitterUrl(url)) {
+      try {
+        media = await resolveTwitter(url, quality, mode)
+      } catch (error) {
+        console.warn('X resolver failed:', error.message)
       }
     }
 
